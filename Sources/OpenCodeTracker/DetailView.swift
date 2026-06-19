@@ -1,4 +1,6 @@
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
 
 struct DetailView: View {
     @Environment(StatsProvider.self) var stats
@@ -235,8 +237,11 @@ struct DetailView: View {
 // MARK: - Settings content
 
 struct TrackerSettingsView: View {
+    @Environment(StatsProvider.self) var stats
+
     @AppStorage("displayFormat") private var displayFormat: String = AppDisplayFormat.costOnly.rawValue
     @AppStorage("refreshInterval") private var refreshInterval: Int = 300
+    @AppStorage("customDbPath") private var customDbPath: String = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -269,9 +274,57 @@ struct TrackerSettingsView: View {
                 .labelsHidden()
             }
 
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Database path")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                TextField("", text: $customDbPath, prompt: defaultPathPrompt)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11, design: .monospaced))
+                    .autocorrectionDisabled()
+
+                HStack(spacing: 8) {
+                    Button("Browse...") {
+                        browseForDb()
+                    }
+                    .controlSize(.small)
+
+                    if !customDbPath.trimmingCharacters(in: .whitespaces).isEmpty {
+                        Button("Reset default") {
+                            customDbPath = ""
+                            Task { await stats.refresh() }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
+            .onChange(of: customDbPath) { _, _ in
+                Task { await stats.refresh() }
+            }
+
             Spacer()
         }
         .padding(12)
+    }
+
+    private var defaultPathPrompt: Text {
+        let defaultPath = NSString(string: "~/.local/share/opencode/opencode.db").expandingTildeInPath
+        return Text("Default: \(defaultPath)")
+    }
+
+    private func browseForDb() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.database, .data]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.title = "Select OpenCode Database"
+        panel.message = "Choose an opencode.db file"
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        customDbPath = url.path
+        Task { await stats.refresh() }
     }
 }
 

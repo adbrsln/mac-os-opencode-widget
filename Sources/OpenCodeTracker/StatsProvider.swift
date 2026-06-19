@@ -4,11 +4,15 @@ import Observation
 enum TrackerError: LocalizedError {
     case notFound
     case queryFailed(Int)
+    case dbNotFound(String)
+    case customPathNotSet
 
     var errorDescription: String? {
         switch self {
         case .notFound: "opencode binary not found"
-        case .queryFailed(let code): "opencode db exited with code \(code)"
+        case .queryFailed(let code): "query exited with code \(code)"
+        case .dbNotFound(let path): "DB not found: \(path)"
+        case .customPathNotSet: "No database path configured"
         }
     }
 }
@@ -22,6 +26,20 @@ class StatsProvider {
     var isLoading = false
 
     private var pollingTask: Task<Void, Never>?
+
+    var customDbPath: String {
+        UserDefaults.standard.string(forKey: "customDbPath") ?? ""
+    }
+
+    var resolvedDbPath: String {
+        let custom = customDbPath.trimmingCharacters(in: .whitespaces)
+        if !custom.isEmpty { return custom }
+        return NSString(string: "~/.local/share/opencode/opencode.db").expandingTildeInPath
+    }
+
+    var isCustomPath: Bool {
+        !customDbPath.trimmingCharacters(in: .whitespaces).isEmpty
+    }
 
     deinit {
         stopPolling()
@@ -49,19 +67,47 @@ class StatsProvider {
         isLoading = true
         defer { isLoading = false }
 
+        if isCustomPath {
+            await refreshCustomPath()
+        } else {
+            await refreshDefaultPath()
+        }
+    }
+
+    private func refreshDefaultPath() async {
         guard let opencodePath = findOpenCode() else {
             status = StatusInfo(
                 isAvailable: false,
                 lastRefresh: Date(),
-                error: "opencode not found"
+                error: TrackerError.notFound.errorDescription
             )
             return
         }
+        await runQueries { query in
+            try await runOpenCodeQuery(opencodePath, query)
+        }
+    }
 
+    private func refreshCustomPath() async {
+        let dbPath = resolvedDbPath
+        guard FileManager.default.fileExists(atPath: dbPath) else {
+            status = StatusInfo(
+                isAvailable: false,
+                lastRefresh: Date(),
+                error: TrackerError.dbNotFound(dbPath).errorDescription
+            )
+            return
+        }
+        await runQueries { query in
+            try await runSqliteQuery(dbPath, query)
+        }
+    }
+
+    private func runQueries(_ runner: @escaping (String) async throws -> Data) async {
         do {
-            async let today = try queryTodayStats(opencodePath)
-            async let models = try queryModelStats(opencodePath)
-            async let week = try queryWeekStats(opencodePath)
+            async let today = try queryTodayStats(runner)
+            async let models = try queryModelStats(runner)
+            async let week = try queryWeekStats(runner)
 
             todayStats = try await today
             modelStats = try await models
@@ -120,12 +166,33 @@ private func findOpenCode() -> String? {
     return nil
 }
 
-// MARK: - Query execution
+// MARK: - Query runners
 
-private func runQuery(_ opencodePath: String, _ query: String) async throws -> Data {
+private func runOpenCodeQuery(_ opencodePath: String, _ query: String) async throws -> Data {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: opencodePath)
     process.arguments = ["db", query, "--format", "json"]
+
+    let stdout = Pipe()
+    let stderr = Pipe()
+    process.standardOutput = stdout
+    process.standardError = stderr
+
+    try process.run()
+    process.waitUntilExit()
+
+    guard process.terminationStatus == 0 else {
+        let _ = stderr.fileHandleForReading.readDataToEndOfFile()
+        throw TrackerError.queryFailed(Int(process.terminationStatus))
+    }
+
+    return stdout.fileHandleForReading.readDataToEndOfFile()
+}
+
+private func runSqliteQuery(_ dbPath: String, _ query: String) async throws -> Data {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+    process.arguments = ["-json", dbPath, query]
 
     let stdout = Pipe()
     let stderr = Pipe()
@@ -179,14 +246,14 @@ GROUP BY model
 ORDER BY total_cost DESC
 """
 
-private func queryTodayStats(_ path: String) async throws -> TodayStats {
-    let data = try await runQuery(path, todayQuery)
+private func queryTodayStats(_ runner: (String) async throws -> Data) async throws -> TodayStats {
+    let data = try await runner(todayQuery)
     let results = try JSONDecoder().decode([TodayStats].self, from: data)
     return results.first ?? TodayStats()
 }
 
-private func queryModelStats(_ path: String) async throws -> [ModelStats] {
-    let data = try await runQuery(path, modelQuery)
+private func queryModelStats(_ runner: (String) async throws -> Data) async throws -> [ModelStats] {
+    let data = try await runner(modelQuery)
     let raw = try JSONDecoder().decode([ModelStats].self, from: data)
     return mergeModelStats(raw)
 }
@@ -208,8 +275,8 @@ private func mergeModelStats(_ stats: [ModelStats]) -> [ModelStats] {
     return merged.values.sorted { $0.totalCost > $1.totalCost }
 }
 
-private func queryWeekStats(_ path: String) async throws -> WeekStats {
-    let data = try await runQuery(path, weekQuery)
+private func queryWeekStats(_ runner: (String) async throws -> Data) async throws -> WeekStats {
+    let data = try await runner(weekQuery)
     let results = try JSONDecoder().decode([WeekStats].self, from: data)
     return results.first ?? WeekStats()
 }
